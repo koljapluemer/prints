@@ -1,0 +1,22 @@
+# FreeCAD backups
+*.FCBak
+*.FCStd1
+
+# Python
+__pycache__/
+*.pyc
+
+# Arduino / ESP32 build output (rebuildable)
+**/firmware/build/
+
+# Sliced output (printer/filament specific)
+*.gcode
+*.bgcode
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# OS / editor junk
+.DS_Store
+*~
+*.swp

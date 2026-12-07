@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E-Paper Uploader</title>
+<style>
+  :root { --bg: #f4f4f1; --fg: #1c1c1c; --muted: #666; --line: #ccc; --accent: #c0281e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #18181a; --fg: #e8e8e8; --muted: #999; --line: #3a3a3a; --accent: #ff6b5e; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px 16px; background: var(--bg); color: var(--fg);
+         font: 15px/1.45 system-ui, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  #drop { border: 2px dashed var(--line); border-radius: 8px; padding: 16px; text-align: center;
+          color: var(--muted); cursor: pointer; }
+  #drop.over { border-color: var(--accent); color: var(--fg); }
+  .previews { display: flex; gap: 16px; flex-wrap: wrap; margin: 16px 0; }
+  .previews figure { margin: 0; }
+  .previews figcaption { font-size: 12px; color: var(--muted); }
+  canvas.view { width: 280px; max-width: 100%; aspect-ratio: 1; image-rendering: pixelated;
+                border: 1px solid var(--line); background: #fff; display: block; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+  label { display: inline-flex; gap: 6px; align-items: center; }
+  button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line);
+           background: transparent; color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  #log { font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; color: var(--muted);
+         border-top: 1px solid var(--line); margin-top: 16px; padding-top: 8px; max-height: 200px; overflow: auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>E-Paper Uploader · 200×200 BWYR</h1>
+
+  <div id="drop">Drop, paste or click to choose an image
+    <input id="file" type="file" accept="image/*" hidden>
+  </div>
+
+  <div class="previews">
+    <figure><canvas id="src" class="view" width="200" height="200"></canvas><figcaption>input (cropped)</figcaption></figure>
+    <figure><canvas id="out" class="view" width="200" height="200"></canvas><figcaption>dithered preview</figcaption></figure>
+  </div>
+
+  <div class="row">
+    <label>Fit <select id="fit"><option value="cover">fill (crop)</option><option value="contain">fit (letterbox)</option></select></label>
+    <label>Dither <select id="dither">
+      <option value="fs">Floyd–Steinberg</option>
+      <option value="atkinson">Atkinson</option>
+      <option value="none">none (nearest)</option>
+    </select></label>
+    <button id="rot">Rotate 90°</button>
+  </div>
+  <div class="row">
+    <label>Brightness <input id="bright" type="range" min="-60" max="60" value="0"></label>
+    <label>Contrast <input id="contrast" type="range" min="-60" max="60" value="0"></label>
+    <label>Saturation <input id="sat" type="range" min="-100" max="100" value="0"></label>
+  </div>
+  <div class="row">
+    <button id="connect">Connect</button>
+    <button id="send" class="primary" disabled>Send to display</button>
+  </div>
+
+  <div id="log"></div>
+</main>
+
+<script>
+const W = 200, H = 200;
+// Index = value the panel expects. `match` is roughly what the panel really shows
+// (used for nearest-colour matching); `show` is used for the preview.
+const PALETTE = [
+  { name: 'black',  match: [ 25,  25,  30], show: [  0,   0,   0] },
+  { name: 'white',  match: [245, 245, 240], show: [255, 255, 255] },
+  { name: 'yellow', match: [235, 200,   0], show: [240, 205,   0] },
+  { name: 'red',    match: [185,  25,  25], show: [200,  20,  20] },
+];
+
+const $ = id => document.getElementById(id);
+const log = msg => { $('log').textContent += msg + '\n'; $('log').scrollTop = 1e9; };
+
+let img = null, rotation = 0, packed = null;
+
+// ---- Image loading ----
+function loadFile(file) {
+  if (!file || !file.type.startsWith('image/')) return;
+  const url = URL.createObjectURL(file);
+  const im = new Image();
+  im.onload = () => { img = im; rotation = 0; render(); URL.revokeObjectURL(url); };
+  im.src = url;
+}
+$('drop').onclick = () => $('file').click();
+$('file').onchange = e => loadFile(e.target.files[0]);
+$('drop').ondragover = e => { e.preventDefault(); $('drop').classList.add('over'); };
+$('drop').ondragleave = () => $('drop').classList.remove('over');
+$('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('over'); loadFile(e.dataTransfer.files[0]); };
+window.onpaste = e => { for (const it of e.clipboardData.items) if (it.type.startsWith('image/')) loadFile(it.getAsFile()); };
+
+for (const id of ['fit', 'dither', 'bright', 'contrast', 'sat']) $(id).oninput = render;
+$('rot').onclick = () => { rotation = (rotation + 90) % 360; render(); };
+
+// ---- Rendering ----
+function render() {
+  if (!img) return;
+  const src = $('src').getContext('2d', { willReadFrequently: true });
+  src.save();
+  src.fillStyle = '#fff';
+  src.fillRect(0, 0, W, H);
+  src.translate(W / 2, H / 2);
+  src.rotate(rotation * Math.PI / 180);
+  const iw = img.naturalWidth, ih = img.naturalHeight;
+  const swap = rotation % 180 !== 0;
+  const bw = swap ? ih : iw, bh = swap ? iw : ih;      // bounding box after rotation
+  const s = ($('fit').value === 'cover' ? Math.max : Math.min)(W / bw, H / bh);
+  src.imageSmoothingQuality = 'high';
+  src.drawImage(img, -iw * s / 2, -ih * s / 2, iw * s, ih * s);
+  src.restore();
+
+  const px = src.getImageData(0, 0, W, H).data;
+  const idx = dither(adjust(px), $('dither').value);
+
+  // Preview
+  const out = $('out').getContext('2d');
+  const od = out.createImageData(W, H);
+  for (let i = 0; i < W * H; i++) {
+    const c = PALETTE[idx[i]].show;
+    od.data.set([c[0], c[1], c[2], 255], i * 4);
+  }
+  out.putImageData(od, 0, 0);
+
+  // Pack: 4 px per byte, leftmost pixel in the high bits.
+  packed = new Uint8Array(W * H / 4);
+  for (let i = 0; i < W * H; i++) packed[i >> 2] |= idx[i] << (6 - 2 * (i & 3));
+  $('send').disabled = !port;
+}
+
+// Brightness / contrast / saturation, returns Float32 RGB.
+function adjust(px) {
+  const b = +$('bright').value * 2, c = 1 + $('contrast').value / 100, sat = 1 + $('sat').value / 100;
+  const f = new Float32Array(W * H * 3);
+  for (let i = 0; i < W * H; i++) {
+    let r = px[i * 4], g = px[i * 4 + 1], bl = px[i * 4 + 2];
+    const y = 0.299 * r + 0.587 * g + 0.114 * bl;
+    r = y + (r - y) * sat; g = y + (g - y) * sat; bl = y + (bl - y) * sat;
+    f[i * 3]     = (r  - 128) * c + 128 + b;
+    f[i * 3 + 1] = (g  - 128) * c + 128 + b;
+    f[i * 3 + 2] = (bl - 128) * c + 128 + b;
+  }
+  return f;
+}
+
+function nearest(r, g, b) {
+  let best = 0, bd = Infinity;
+  for (let k = 0; k < PALETTE.length; k++) {
+    const [pr, pg, pb] = PALETTE[k].match;
+    // weighted RGB distance (cheap perceptual approximation)
+    const d = 2 * (r - pr) ** 2 + 4 * (g - pg) ** 2 + 3 * (b - pb) ** 2;
+    if (d < bd) { bd = d; best = k; }
+  }
+  return best;
+}
+
+const KERNELS = {
+  fs:       [[1, 0, 7 / 16], [-1, 1, 3 / 16], [0, 1, 5 / 16], [1, 1, 1 / 16]],
+  atkinson: [[1, 0, 1 / 8], [2, 0, 1 / 8], [-1, 1, 1 / 8], [0, 1, 1 / 8], [1, 1, 1 / 8], [0, 2, 1 / 8]],
+  none:     [],
+};
+
+function dither(f, mode) {
+  const kernel = KERNELS[mode];
+  const idx = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      const cl = v => v < 0 ? 0 : v > 255 ? 255 : v;
+      const r = cl(f[i * 3]), g = cl(f[i * 3 + 1]), b = cl(f[i * 3 + 2]);
+      const k = nearest(r, g, b);
+      idx[i] = k;
+      const [pr, pg, pb] = PALETTE[k].match;
+      const er = r - pr, eg = g - pg, eb = b - pb;
+      for (const [dx, dy, w] of kernel) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || nx >= W || ny >= H) continue;
+        const j = (ny * W + nx) * 3;
+        f[j] += er * w; f[j + 1] += eg * w; f[j + 2] += eb * w;
+      }
+    }
+  }
+  return idx;
+}
+
+// ---- Serial ----
+let port = null, writer = null, waiters = [];
+
+function waitFor(word, ms) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => { waiters = waiters.filter(w => w !== entry); reject(new Error('timeout waiting for ' + word)); }, ms);
+    const entry = { word, resolve: () => { clearTimeout(t); resolve(); } };
+    waiters.push(entry);
+  });
+}
+
+let reader = null, pipeDone = null;
+
+async function readLoop() {
+  const dec = new TextDecoderStream();
+  pipeDone = port.readable.pipeTo(dec.writable).catch(() => {});
+  reader = dec.readable.getReader();
+  let buf = '';
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let n;
+      while ((n = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, n).trim(); buf = buf.slice(n + 1);
+        if (!line) continue;
+        log('< ' + line);
+        for (const w of waiters.filter(w => line.startsWith(w.word))) { w.resolve(); waiters.splice(waiters.indexOf(w), 1); }
+      }
+    }
+  } catch (e) { log('serial closed: ' + e.message); }
+  await disconnect();
+}
+
+// Releases the port so other tools (arduino-cli upload/monitor) can use it.
+async function disconnect() {
+  if (!port) return;
+  const p = port; port = null;
+  try { await reader?.cancel(); } catch {}
+  await pipeDone;
+  try { writer?.releaseLock(); } catch {}
+  try { await p.close(); } catch {}
+  reader = writer = pipeDone = null;
+  $('connect').textContent = 'Connect'; $('send').disabled = true;
+  log('disconnected');
+}
+
+$('connect').onclick = async () => {
+  if (port) { await disconnect(); return; }
+  if (!('serial' in navigator)) {
+    if (!window.isSecureContext)
+      log(`Web Serial is disabled on insecure pages (${location.origin}). ` +
+          `Open http://localhost:${location.port || 8000}/ or the file:// path instead ` +
+          `(http.server's "http://0.0.0.0:8000" link and LAN IPs don't count as secure).`);
+    else
+      log('Web Serial not available in this browser (' + navigator.userAgent + '). ' +
+          'Use desktop Chrome/Edge; Brave/Firefox/Safari and Android Chrome lack it.');
+    return;
+  }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    writer = port.writable.getWriter();
+    readLoop();
+    $('connect').textContent = 'Disconnect'; $('send').disabled = !packed;
+    log('connected');
+  } catch (e) { log('connect failed: ' + e.message); port = null; }
+};
+
+$('send').onclick = async () => {
+  if (!port || !packed) return;
+  $('send').disabled = true;
+  try {
+    const msg = new Uint8Array(4 + packed.length);
+    msg.set(new TextEncoder().encode('EPD4'));
+    msg.set(packed, 4);
+    const ok = waitFor('OK', 5000), done = waitFor('DONE', 60000);
+    done.catch(() => {});
+    log('> sending ' + packed.length + ' bytes');
+    await writer.write(msg);
+    await ok; log('received by board, refreshing (~20 s)…');
+    await done; log('done');
+  } catch (e) { log('error: ' + e.message); }
+  $('send').disabled = !port;
+};
+</script>
+</body>
+</html>
